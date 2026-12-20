@@ -1,22 +1,24 @@
 # Moonlight Tizen Tuned
 
-An experimental fork of [Moonlight Tizen](https://github.com/brightcraft/moonlight-tizen) by [BrightCraft](https://github.com/brightcraft), focused on smooth, low-latency 4K60 streaming to Samsung TVs. The original project has concluded its development and invites forks like this one. Nearly everything here is the work of BrightCraft and the contributors credited below.
+An experimental, independently maintained fork of [Moonlight Tizen](https://github.com/brightcraft/moonlight-tizen) by [BrightCraft](https://github.com/brightcraft), focused on consistent frame pacing, responsive audio and reliable sessions on Samsung TVs. It grew out of an attempt to play console couch co-op through a PC without moving the console. The same client improvements can benefit ordinary Sunshine PC streaming. We build on the final upstream v2.0.0 code and retain its credits and GPL-3.0 license.
 
 It installs next to the original app as **Moonlight Tuned**, with settings and a pairing of its own.
 
-> **Tested on one TV only:** a 2020 Samsung TU7000 (Tizen 6.0), wired, with Sunshine on an RTX 5080. Reports from other models are welcome.
+> **Experimental source release candidate.** Tested on one 2020 Samsung TU7000 (Tizen 6.0), with Sunshine on an RTX 5080. Other models, codecs and network configurations are not qualified. Keep the original client installed as a fallback. No prebuilt public TV package is included.
+
+Start with 1080p60 and 20 Mbps on a stable LAN; increase resolution and bitrate only after checking audio, frame pacing and recovery. A 4K stream is not necessarily a native 4K source. The fork improves delivery and presentation, not the game's rendering or capture hardware. See [the engineering journey and qualification notes](ENGINEERING.md) for the full context.
 
 ## What is different
 
 **Audio**
-- The Web Audio backend plays stereo on a thread of its own (AudioWorklet and a shared ring buffer), so a busy user interface no longer interrupts the sound. It measures the bursts in which the TV fetches audio, and evens out the clock drift between PC and TV. Where the TV doesn't support this, and for surround sound, the original scheduler is used.
+- The Web Audio backend can play stereo through AudioWorklet and a shared ring buffer, reducing dependence on the UI thread. It measures the bursts in which the TV fetches audio and compensates for clock drift. Where the TV doesn't support this, and for surround sound, the original scheduler is used.
 - The jitter buffer can be set as low as 10 ms. On the TV above, 50 ms worked best.
-- 7.1 is mixed down to 5.1 first, so that the center channel with the dialogue isn't lost on a TV with two speakers.
-- Lost packets no longer add to the delay.
+- 7.1 is mixed down to 5.1 first to address a reported missing-center-channel dialogue issue. This is a code fix, not a guarantee that every cutscene or host audio configuration is corrected.
+- The scheduler is designed to prevent lost packets from ratcheting up playback delay.
 
 **Video**
-- Frame pacing is based on when frames arrive. Before, one network stall could leave a delay that stayed for many seconds.
-- Updating the statistics never holds up the video.
+- Frame pacing is based on when frames arrive, rather than carrying a stalled schedule forward.
+- Statistics updates are decoupled from video submission.
 - The overlay also shows percentiles, the evenness of frame arrival, audio levels, and how much video waits inside the TV. The TV's own counters don't reveal that backlog.
 
 **Reliability**
@@ -31,14 +33,14 @@ It installs next to the original app as **Moonlight Tuned**, with settings and a
 | Audio buffered on the TV | about 135 ms on average | about 75 ms |
 | Interruptions | 4 in 80 s | none in 270 s |
 
-These are single runs of a 4K60 HEVC stream at 35 Mbps, not a benchmark. Brief interruptions can still happen, mostly seen in short runs. In a simulation, a 150 ms stall could leave up to 142 ms of video delay with the previous pacing, and none with the new one.
+These are reported single runs of a 4K60 HEVC stream at 35 Mbps, not a controlled benchmark or a guarantee of uninterrupted playback. The buffer and backend both changed, so their individual effects are not isolated. The approximately 60 ms reduction is audio buffering, not controller-to-screen latency. In a simulation, a 150 ms stall could leave up to 142 ms of video delay with the previous pacing, and none with the new one. Brief interruptions remain possible.
 
 ## If a wired stream stops after 10 seconds
 
-The Ethernet port of many Samsung TVs runs at 100 Mbps. A PC with a faster port sends each frame as a burst, and the part that the network can't buffer is lost. On the setup above, 4K streams of 30 Mbps and more showed a black picture with sound and then ended with a connection error, although the average was far below 100 Mbps. Two things helped:
+On the tested setup, the TV's Ethernet link was 100 Mbps. 4K streams of 30 Mbps and more showed a black picture with sound and then ended with a connection error, although the average was far below 100 Mbps. Burst delivery exceeding the receiving path's buffering is a plausible explanation; it is not established as the cause on all TVs. Two things helped on this setup:
 
 - Lower the bitrate. 20 Mbps worked right away.
-- Set the PC's network port to 100 Mbps full duplex while streaming. After that, 35 Mbps ran without loss. This limits all traffic of the PC, so set it back afterwards.
+- A temporary 100 Mbps full-duplex host link was tested; a 35 Mbps run then completed without reported loss. This is a host-specific diagnostic workaround, not a requirement or default. It limits all PC traffic and may interrupt connectivity; do not change it on a remote or shared system without a recovery plan. Restore the original link settings after testing. Prefer lowering bitrate or addressing network pacing first.
 
 ## Build and test
 
@@ -48,7 +50,7 @@ Build it like the original, with the included `Dockerfile` or by following the [
 node --test tools/tests/*.test.js
 ```
 
-Parts of this fork were written with the help of AI tools, and tested on the TV described above.
+For installation, build and sign your own package with the appropriate Tizen developer certificates, then add and pair your Sunshine host normally. The upstream installation and update links below refer to the **original** client; they do not install or update this fork. Never share signing keys, pairing certificates or personal host configuration. No port forwarding is required for the local-network use case.
 
 ---
 
