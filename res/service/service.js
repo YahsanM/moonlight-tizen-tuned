@@ -89,7 +89,7 @@ function startLocalServer() {
   }
   // Check if the local server is already running to avoid multiple instances
   if (localServer) {
-    logAndSend('Local HTTP server is already running on http://' + tvIp + ':8888');
+    logAndSend('Local HTTP server is already running on http://' + tvIp + ':8889');
     return;
   }
   // Create a local HTTP server to serve box art images for Smart Hub Preview
@@ -148,9 +148,9 @@ function startLocalServer() {
   localServer.on('error', function(err) {
     logAndSend('Local HTTP server error: ' + err.message);
   });
-  // Start listening on port 8888 for incoming HTTP requests
-  localServer.listen(8888, '0.0.0.0', function() {
-    logAndSend('Local HTTP server listening on http://0.0.0.0:8888 (TV IP: ' + tvIp + ')');
+  // Start listening on port 8889 for incoming HTTP requests
+  localServer.listen(8889, '0.0.0.0', function() {
+    logAndSend('Local HTTP server listening on http://0.0.0.0:8889 (TV IP: ' + tvIp + ')');
   });
 }
 

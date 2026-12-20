@@ -1,3 +1,61 @@
+# Moonlight Tizen Tuned
+
+An experimental fork of [Moonlight Tizen](https://github.com/brightcraft/moonlight-tizen) by [BrightCraft](https://github.com/brightcraft), focused on smooth, low-latency 4K60 streaming to Samsung TVs. The original project has concluded its development and invites forks like this one. Nearly everything here is the work of BrightCraft and the contributors credited below.
+
+It installs next to the original app as **Moonlight Tuned**, with settings and a pairing of its own.
+
+> **Tested on one TV only:** a 2020 Samsung TU7000 (Tizen 6.0), wired, with Sunshine on an RTX 5080. Reports from other models are welcome.
+
+## What is different
+
+**Audio**
+- The Web Audio backend plays stereo on a thread of its own (AudioWorklet and a shared ring buffer), so a busy user interface no longer interrupts the sound. It measures the bursts in which the TV fetches audio, and evens out the clock drift between PC and TV. Where the TV doesn't support this, and for surround sound, the original scheduler is used.
+- The jitter buffer can be set as low as 10 ms. On the TV above, 50 ms worked best.
+- 7.1 is mixed down to 5.1 first, so that the center channel with the dialogue isn't lost on a TV with two speakers.
+- Lost packets no longer add to the delay.
+
+**Video**
+- Frame pacing is based on when frames arrive. Before, one network stall could leave a delay that stayed for many seconds.
+- Updating the statistics never holds up the video.
+- The overlay also shows percentiles, the evenness of frame arrival, audio levels, and how much video waits inside the TV. The TV's own counters don't reveal that backlog.
+
+**Reliability**
+- Hosts aren't polled while streaming.
+- An error in the user interface while a stream ends no longer blocks every later connection.
+- Settings share one database connection, and a failed read never overwrites the pairing.
+
+## Measured on that TV
+
+| | Original scheduler, 100 ms buffer | Audio thread, 50 ms buffer |
+|---|---|---|
+| Audio buffered on the TV | about 135 ms on average | about 75 ms |
+| Interruptions | 4 in 80 s | none in 270 s |
+
+These are single runs of a 4K60 HEVC stream at 35 Mbps, not a benchmark. Brief interruptions can still happen, mostly seen in short runs. In a simulation, a 150 ms stall could leave up to 142 ms of video delay with the previous pacing, and none with the new one.
+
+## If a wired stream stops after 10 seconds
+
+The Ethernet port of many Samsung TVs runs at 100 Mbps. A PC with a faster port sends each frame as a burst, and the part that the network can't buffer is lost. On the setup above, 4K streams of 30 Mbps and more showed a black picture with sound and then ended with a connection error, although the average was far below 100 Mbps. Two things helped:
+
+- Lower the bitrate. 20 Mbps worked right away.
+- Set the PC's network port to 100 Mbps full duplex while streaming. After that, 35 Mbps ran without loss. This limits all traffic of the PC, so set it back afterwards.
+
+## Build and test
+
+Build it like the original, with the included `Dockerfile` or by following the [Development Guide](https://github.com/brightcraft/moonlight-tizen/wiki/Development-Guide). The tests need Node.js 22 and no TV:
+
+```
+node --test tools/tests/*.test.js
+```
+
+Parts of this fork were written with the help of AI tools, and tested on the TV described above.
+
+---
+
+The README of the original project follows.
+
+---
+
 # 🌙 Moonlight Tizen
 
 [![Release Version](https://img.shields.io/github/v/release/brightcraft/moonlight-tizen?style=for-the-badge&logo=github)](https://github.com/brightcraft/moonlight-tizen/releases/latest)

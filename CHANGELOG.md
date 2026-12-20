@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## v2.0.1 (Moonlight Tizen Tuned)
+
+### Added
+- Stereo playback on a separate audio thread for the Web Audio backend, with drift correction
+- Percentiles, frame arrival, audio levels and the backlog inside the TV in the performance statistics
+- Tests for the frame pacing, audio, messages and settings storage
+
+### Changed
+- Frame pacing follows the arrival of the frames, so a stall leaves no lasting delay
+- The audio jitter buffer can be set from 10 ms in steps of 5 ms
+- Hosts are not polled while streaming
+- Separate application ID, so that it can be installed next to the original
+
+### Fixed
+- Dialogue missing from 7.1 sound on TVs with two speakers when using the Web Audio backend
+- Lost audio packets adding to the audio delay
+- Errors in the user interface blocking all later connections
+- Failed reads of the settings overwriting the pairing
+
 ## v2.0.0
 
 ### Added

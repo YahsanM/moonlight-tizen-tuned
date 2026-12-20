@@ -437,6 +437,12 @@ function beginBackgroundPollingOfHost(host) {
 
 // Begins background polling of all hosts in the `hosts` object
 function startPollingHosts() {
+  // A network scan that was still running when the stream started ends up here once it is aborted.
+  // The hosts are polled again when the stream ends and their view is entered.
+  if (isInGame) {
+    return Promise.resolve([]);
+  }
+
   var pollPromises = [];
   for (var hostUID in hosts) {
     pollPromises.push(beginBackgroundPollingOfHost(hosts[hostUID]));
@@ -2978,18 +2984,18 @@ function showApps(host) {
                   // Extract the local filesystem path from the resolved file URI
                   var localPngPath = resolvedPromise.replace('file://', '');
                   appEntry.txtPath = localPngPath;
-                  appEntry.imageUri = 'http://' + tvIp + ':8888/' + filename + cacheBuster;
+                  appEntry.imageUri = 'http://' + tvIp + ':8889/' + filename + cacheBuster;
                   resolveBoxArt();
                 } else {
                   try {
                     // Resolve the Tizen Documents directory to obtain the local preview image path
                     var documentsPath = tizen.filesystem.toURI('documents').replace('file://', '');
                     appEntry.txtPath = documentsPath + '/' + filename;
-                    appEntry.imageUri = 'http://' + tvIp + ':8888/' + filename + cacheBuster;
+                    appEntry.imageUri = 'http://' + tvIp + ':8889/' + filename + cacheBuster;
                   } catch(err) {
                     // Fall back to the default Tizen Documents path if the directory URI cannot be resolved
                     appEntry.txtPath = '/opt/usr/home/owner/content/Documents/' + filename;
-                    appEntry.imageUri = 'http://' + tvIp + ':8888/' + filename + cacheBuster;
+                    appEntry.imageUri = 'http://' + tvIp + ':8889/' + filename + cacheBuster;
                   }
                   resolveBoxArt();
                 }
@@ -3160,6 +3166,11 @@ function enterStreamView() {
   $('#loadingSpinner').css('display', 'inline-block');
 
   isInGame = true;
+  // Keep the network and the CPU of the TV free for the stream
+  stopPollingHosts();
+  if (typeof window.abortSubnetScan === 'function') {
+    window.abortSubnetScan();
+  }
   fullscreenWasmModule();
   handleOnScreenOverlays();
   Navigation.stop();
@@ -3710,7 +3721,11 @@ function createObjectStore(dataBase) {
   }
 }
 
-// Open the IndexedDB database and create an object store if it doesn't exist
+// Callbacks waiting for the database that is being opened, or null if it isn't being opened
+let dbCallbacks = null;
+
+// Opens the database once for all of the callers. The callback is also invoked if that failed, in
+// which case db is still null and the access to it reports the error.
 function openIndexDB(callback) {
   if (db) {
     // Database already opened
@@ -3718,28 +3733,55 @@ function openIndexDB(callback) {
     return;
   }
 
+  if (dbCallbacks) {
+    // Database is already being opened
+    dbCallbacks.push(callback);
+    return;
+  }
+  dbCallbacks = [callback];
+
+  const finish = function() {
+    const pending = dbCallbacks;
+    dbCallbacks = null;
+    pending.forEach(function(pendingCallback) {
+      try {
+        pendingCallback();
+      } catch (err) {
+        console.error('%c[index.js, openIndexDB]', 'color: red;', 'Error: A callback of the database failed: ', err);
+      }
+    });
+  };
+
   console.log('%c[index.js, openIndexDB]', 'color: green;', 'Opening IndexedDB...');
   if (navigator.storage && navigator.storage.persist) {
-    navigator.storage.persisted().then(persistent => {
-      if (persistent) {
-        console.log('%c[index.js, openIndexDB]', 'color: green;', 'Storage will not be cleared except by explicit user action.');
-      } else {
-        console.log('%c[index.js, openIndexDB]', 'color: green;', 'Storage may be cleared by the UA under storage pressure.');
-      }
+    // Ask for the settings and the pairing not to be evicted when the TV runs low on storage
+    navigator.storage.persist().then(persistent => {
+      console.log('%c[index.js, openIndexDB]', 'color: green;', persistent
+        ? 'Storage will not be cleared except by explicit user action.'
+        : 'Storage may be cleared by the UA under storage pressure.');
+    }).catch(err => {
+      console.warn('%c[index.js, openIndexDB]', 'color: orange;', 'Warning: Unable to request persistent storage: ', err);
     });
   } else {
     console.warn('%c[index.js, openIndexDB]', 'color: orange;', 'Warning: Persistent storage is not available!');
   }
 
-  if (!indexedDB) {
-    indexedDB = self.indexedDB || self.webkitIndexedDB || self.mozIndexedDB || self.OIndexedDB || self.msIndexedDB;
-  }
-
   // Create/open database
-  const request = indexedDB.open(DB_NAME, DB_VERSION);
+  let request;
+  try {
+    if (!indexedDB) {
+      indexedDB = self.indexedDB || self.webkitIndexedDB || self.mozIndexedDB || self.OIndexedDB || self.msIndexedDB;
+    }
+    request = indexedDB.open(DB_NAME, DB_VERSION);
+  } catch (err) {
+    console.error('%c[index.js, openIndexDB]', 'color: red;', 'Error: Cannot open the IndexedDB database: ', err);
+    finish();
+    return;
+  }
 
   request.onerror = function(e) {
     console.error('%c[index.js, openIndexDB]', 'color: red;', 'Error: Cannot create or access the IndexedDB database: ', e);
+    finish();
   };
 
   request.onsuccess = function(e) {
@@ -3750,16 +3792,12 @@ function openIndexDB(callback) {
       console.error('%c[index.js, openIndexDB]', 'color: red;', 'Error: Failed to create or access the IndexedDB database: ', e);
     };
 
-    // Interim solution to create an objectStore
-    if (db.setVersion && db.version != DB_VERSION) {
-      const setVersion = db.setVersion(DB_VERSION);
-      setVersion.onsuccess = function() {
-        createObjectStore(db);
-        callback();
-      };
-    } else {
-      callback();
-    }
+    // Open the database again on the next access if the TV closes it
+    db.onclose = function() {
+      db = null;
+    };
+
+    finish();
   };
 
   request.onupgradeneeded = function(e) {
@@ -3774,33 +3812,53 @@ function callCb(key, value, callbackFunction) {
   callbackFunction(obj);
 }
 
-// Retrieve data from the IndexedDB database using the given key and call the callback function with the retrieved value
+// Data that the application creates anew when there is none, which overwrites what is stored
+const identityKeys = ['cert', 'uniqueid', 'hosts'];
+
+// Reads the data stored at a key. Settings that can't be read are reported as not stored, so that
+// their default applies. The pairing and the hosts are not reported at all in that case, because
+// they would be taken for missing and be replaced.
 function getData(key, callbackFunction) {
   let cb = function() {
+    let finished = false;
+    const fail = function(err) {
+      if (finished) {
+        return;
+      }
+      finished = true;
+      console.error('%c[index.js, getData]', 'color: red;', 'Error: Unable to read data at the key: ' + key + ' from IndexedDB: ', err);
+      if (identityKeys.indexOf(key) < 0) {
+        callCb(key, null, callbackFunction);
+      }
+    };
+
     try {
       // Open a transaction to the database
       const transaction = db.transaction(STORE_NAME, 'readonly');
       const readRequest = transaction.objectStore(STORE_NAME).get(key);
+
       // Retrieve the data that was stored
       readRequest.onsuccess = function(e) {
-        console.log('%c[index.js, getData]', 'color: green;', 'Reading data from DB key: ' + key + ' with value: ' + readRequest.result);
         let value = null;
-        if (readRequest.result) {
-          value = JSON.parse(readRequest.result);
+        try {
+          if (readRequest.result) {
+            value = JSON.parse(readRequest.result);
+          }
+        } catch (err) {
+          fail(err);
+          return;
         }
+        finished = true;
         callCb(key, value, callbackFunction);
       };
-      // Handle the error event for the transaction
-      transaction.onerror = function(e) {
-        console.error('%c[index.js, getData]', 'color: red;', 'Error: Unable to read data at the: ' + key + ' from IndexedDB: ' + e);
-        callCb(key, value, callbackFunction);
-      };
+
+      transaction.onerror = fail;
+      transaction.onabort = fail;
     } catch (err) {
-      console.error('%c[index.js, getData]', 'color: red;', 'Error: Something went wrong while reading data at the key: ' + key + ' from IndexedDB: ' + err);
-      callCb(key, value, callbackFunction);
+      fail(err);
     }
   };
-  // If the database is already open, call the callback function. Otherwise, open the database first.
+
   if (db) {
     cb();
   } else {

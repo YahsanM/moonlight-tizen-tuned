@@ -9,6 +9,8 @@
 #include <h264_stream.h>
 
 #include <assert.h>
+#include <emscripten.h>
+#include <emscripten/threading.h>
 #include <pthread.h>
 #include <unistd.h>
 
@@ -29,9 +31,7 @@ using EmssAsyncResult = samsung::wasm::OperationResult;
 using HTMLAsyncResult = samsung::wasm::OperationResult;
 using TimeStamp = samsung::wasm::Seconds;
 
-static constexpr TimeStamp kFrameTimeMargin = 0.5ms;
 static constexpr TimeStamp kPacingSpinTime = 1ms;
-static constexpr TimeStamp kTimeWindow = 1s;
 static constexpr uint32_t kSampleRate = 48000;
 
 // Maximum time to wait for each step of the media pipeline setup. The TV normally completes each
@@ -47,11 +47,9 @@ static std::vector<unsigned char> s_DecodeBuffer;
 
 static TimeStamp s_frameDuration;
 static TimeStamp s_pktPts;
-static TimeStamp s_ptsDiff;
-static TimeStamp s_lastSec;
+static FramePacer s_FramePacer;
 
 static std::chrono::time_point<std::chrono::steady_clock> s_firstAppend;
-static std::chrono::time_point<std::chrono::steady_clock> s_lastTime;
 
 static bool s_hasFirstFrame = false;
 static bool s_FramePacingEnabled = false;
@@ -60,6 +58,17 @@ static uint64_t totalBytes = 0;
 static int m_LastFrameNumber = 0;
 
 static std::string s_StatString = "";
+
+// Latest statistics on their way to the main thread, which the decoder thread must never wait for
+static std::mutex s_StatMutex;
+static std::string s_PendingStatString;
+static bool s_StatDeliveryPending = false;
+
+// Presentation timestamp in seconds up to which the TV accepted the video, or zero before that
+static std::atomic<double> s_AcceptedPts(0.0);
+
+// Time at which the previous frame arrived, or zero before the first one
+static uint64_t s_lastEnqueueTimeUs = 0;
 
 static VIDEO_STATS m_ActiveWndVideoStats;
 static VIDEO_STATS m_LastWndVideoStats;
@@ -510,8 +519,11 @@ int MoonlightInstance::VidDecSetup(int videoFormat, int width, int height, int r
 
   // Initialize the packet presentation timestamp
   s_pktPts = 0s;
-  s_ptsDiff = 0s;
-  s_lastSec = 0s;
+
+  // Start the frame pacing without a baseline from a previous stream
+  s_FramePacer.Reset(s_frameDuration.count());
+  s_lastEnqueueTimeUs = 0;
+  s_AcceptedPts = 0.0;
 
   // Flag indicating whether this is the first frame of video to be decoded
   s_hasFirstFrame = false;
@@ -520,7 +532,7 @@ int MoonlightInstance::VidDecSetup(int videoFormat, int width, int height, int r
   s_FramePacingEnabled = g_Instance->m_FramePacingEnabled;
 
   // Preallocate space for the performance stats string
-  s_StatString.resize(1000);
+  s_StatString.resize(2000);
 
   // Clear active window video statistics to start fresh
   memset(&m_ActiveWndVideoStats, 0, sizeof(m_ActiveWndVideoStats));
@@ -551,6 +563,14 @@ int MoonlightInstance::VidDecSetup(int videoFormat, int width, int height, int r
 
 void MoonlightInstance::VidDecCleanup(void) {
   ClLogMessage("Starting video decoding cleanup...\n");
+
+  // Summarize the whole session, so that sessions can be compared without watching the overlay
+  const LatencyHistogram& delay = m_GlobalVideoStats.submitDelay;
+  const LatencyHistogram& interval = m_GlobalVideoStats.arrivalInterval;
+  ClLogMessage("Session summary: %u frames, %u lost by the network, time in app p95/p99/max %u/%u/%u ms, arrival interval p95/p99/max %u/%u/%u ms\n",
+    m_GlobalVideoStats.totalFrames, m_GlobalVideoStats.networkDroppedFrames,
+    delay.Percentile(95), delay.Percentile(99), delay.max,
+    interval.Percentile(95), interval.Percentile(99), interval.max);
 
   // Clear the decode buffer
   s_DecodeBuffer.clear();
@@ -618,32 +638,21 @@ int MoonlightInstance::VidDecSubmitDecodeUnit(PDECODE_UNIT decodeUnit) {
 
   // Check if the frame pacing is enabled
   if (s_FramePacingEnabled) {
-    // Calculate the time elapsed since the first frame
-    TimeStamp fromStart = now - s_firstAppend;
-    // Wait until the packet timestamp is within the frame time margin
-    while (s_pktPts > fromStart - s_ptsDiff + kFrameTimeMargin) {
-      // Calculate the remaining wait time until the packet timestamp is within the frame time margin
-      TimeStamp waitTime = s_pktPts - (fromStart - s_ptsDiff + kFrameTimeMargin);
+    // Calculate how long to hold the frame back, based on when it arrived rather than on when this
+    // thread got to it
+    double fromStart = TimeStamp(now - s_firstAppend).count();
+    double queuedTime = (double)(LiGetMicroseconds() - decodeUnit->enqueueTimeUs) / 1000000.0;
+    double delay = s_FramePacer.GetDelay(fromStart, fromStart - queuedTime, s_pktPts.count(), LiGetPendingVideoFrames());
+    if (delay > 0.0) {
+      auto submitTime = now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(TimeStamp(delay));
       // Sleep through most of the wait to free up the CPU for the other streaming threads,
       // and only spin for the final stretch in case the sleep wakes up late
-      if (waitTime > kPacingSpinTime) {
-        usleep(std::chrono::duration_cast<std::chrono::microseconds>(waitTime - kPacingSpinTime).count());
+      if (TimeStamp(delay) > kPacingSpinTime) {
+        usleep(std::chrono::duration_cast<std::chrono::microseconds>(TimeStamp(delay) - kPacingSpinTime).count());
       }
-      // Update the current time and recalculate the elapsed time
-      now = std::chrono::steady_clock::now();
-      fromStart = now - s_firstAppend;
-    }
-    // Synchronize packet presentation timing every time window
-    if (fromStart > s_lastSec + kTimeWindow) {
-      // Update the last second to the current time plus the time window
-      s_lastSec += kTimeWindow;
-      // Update the time difference to synchronize with the packet presentation time
-      s_ptsDiff = fromStart - s_pktPts;
+      while (std::chrono::steady_clock::now() < submitTime) {}
     }
   }
-
-  // Update the timestamp of the last packet append
-  s_lastTime = now;
 
   // Calculate the end of the pacing duration in microseconds
   uint64_t pacingEnd = LiGetMicroseconds();
@@ -671,6 +680,8 @@ int MoonlightInstance::VidDecSubmitDecodeUnit(PDECODE_UNIT decodeUnit) {
 
   // Flip performance stats windows roughly every second
   if (nowUs > m_ActiveWndVideoStats.measurementStartUs + 1000000) {
+    // Accumulate active window stats into global stats for overall tracking
+    AddVideoStats(m_ActiveWndVideoStats, m_GlobalVideoStats);
     // Update performance stats overlay if it's enabled
     if (g_Instance->m_PerformanceStatsEnabled == true) {
       // Create a container to hold aggregated stats for display
@@ -682,16 +693,22 @@ int MoonlightInstance::VidDecSubmitDecodeUnit(PDECODE_UNIT decodeUnit) {
       AddVideoStats(m_ActiveWndVideoStats, lastTwoWndStats);
       // Convert the aggregated stats to a display string
       FormatVideoStats(lastTwoWndStats, s_StatString.data(), s_StatString.length());
-      // Send the formatted stats string to the JS frontend for overlay display
-      PostToJs(std::string("StatMsg: ") + s_StatString.data());
+      // Hand the formatted stats string to the main thread for overlay display. This doesn't wait
+      // for the main thread, as that would hold up the video whenever the user interface is busy.
+      {
+        std::lock_guard<std::mutex> lock(s_StatMutex);
+        s_PendingStatString = s_StatString.data();
+        if (!s_StatDeliveryPending) {
+          s_StatDeliveryPending = true;
+          emscripten_async_run_in_main_runtime_thread(EM_FUNC_SIG_V, &MoonlightInstance::DeliverPerformanceStats);
+        }
+      }
       // Clear the stats string buffer for the next use
       std::fill(s_StatString.begin(), s_StatString.end(), 0);
     }
     // Reset byte count for the next measurement interval, even while the overlay is hidden,
     // so that enabling the overlay mid-stream doesn't report every byte since the stream started
     totalBytes = 0;
-    // Accumulate active window stats into global stats for overall tracking
-    AddVideoStats(m_ActiveWndVideoStats, m_GlobalVideoStats);
     // Move current active stats to last window stats and reset active window stats for new interval
     memcpy(&m_LastWndVideoStats, &m_ActiveWndVideoStats, sizeof(m_ActiveWndVideoStats));
     memset(&m_ActiveWndVideoStats, 0, sizeof(m_ActiveWndVideoStats));
@@ -735,8 +752,15 @@ int MoonlightInstance::VidDecSubmitDecodeUnit(PDECODE_UNIT decodeUnit) {
 
   // Track total time spent reassembling and decoding this frame
   m_ActiveWndVideoStats.totalReassemblyTimeUs += (uint64_t)MAX(0, (int64_t)(decodeUnit->enqueueTimeUs - decodeUnit->receiveTimeUs));
-  m_ActiveWndVideoStats.totalDecodeTimeUs += (uint64_t)MAX(0, (int64_t)(LiGetMicroseconds() - decodeUnit->enqueueTimeUs));
+  // The pacing is reported separately, so it isn't counted here as well
+  m_ActiveWndVideoStats.totalDecodeTimeUs += (uint64_t)MAX(0, (int64_t)(LiGetMicroseconds() - decodeUnit->enqueueTimeUs) - (int64_t)(pacingEnd - pacingStart));
   m_ActiveWndVideoStats.decodedFrames++;
+
+  // Record how evenly the frames arrive
+  if (s_lastEnqueueTimeUs != 0) {
+    m_ActiveWndVideoStats.arrivalInterval.Add((uint32_t)((decodeUnit->enqueueTimeUs - s_lastEnqueueTimeUs + 500) / 1000));
+  }
+  s_lastEnqueueTimeUs = decodeUnit->enqueueTimeUs;
 
   // Calculate time before rendering
   uint64_t beforeRender = LiGetMicroseconds();
@@ -747,9 +771,11 @@ int MoonlightInstance::VidDecSubmitDecodeUnit(PDECODE_UNIT decodeUnit) {
     uint64_t afterRender = LiGetMicroseconds();
     // Increment packet timestamp for next frame
     s_pktPts += s_frameDuration;
+    s_AcceptedPts = s_pktPts.count();
     // Track total render time and count rendered frames
     m_ActiveWndVideoStats.totalRenderTimeUs += (afterRender - beforeRender);
     m_ActiveWndVideoStats.renderedFrames++;
+    m_ActiveWndVideoStats.submitDelay.Add((uint32_t)((afterRender - decodeUnit->enqueueTimeUs + 500) / 1000));
   } else {
     ClLogMessage("Appending video packet failed\n");
     return DR_NEED_IDR;
@@ -769,6 +795,8 @@ void MoonlightInstance::AddVideoStats(VIDEO_STATS& src, VIDEO_STATS& dst) {
   dst.totalDecodeTimeUs += src.totalDecodeTimeUs;
   dst.totalPacerTimeUs += src.totalPacerTimeUs;
   dst.totalRenderTimeUs += src.totalRenderTimeUs;
+  dst.submitDelay.Merge(src.submitDelay);
+  dst.arrivalInterval.Merge(src.arrivalInterval);
 
   // Update minimum host processing latency if it's not set or if the source has a valid smaller value
   if (dst.minHostProcessingLatency == 0) {
@@ -935,6 +963,39 @@ void MoonlightInstance::FormatVideoStats(VIDEO_STATS& stats, char* output, int l
       return;
     }
     offset += ret;
+
+    // Print the distributions, as short stalls disappear in the averages above
+    const LatencyHistogram& sessionDelay = m_GlobalVideoStats.submitDelay;
+    ret = snprintf(
+      &output[offset], length - offset,
+      "Time in app p95/p99/max: %u/%u/%u ms (session: %u/%u/%u ms)\n"
+      "Frame arrival interval p95/p99/max: %u/%u/%u ms\n",
+      stats.submitDelay.Percentile(95), stats.submitDelay.Percentile(99), stats.submitDelay.max,
+      sessionDelay.Percentile(95), sessionDelay.Percentile(99), sessionDelay.max,
+      stats.arrivalInterval.Percentile(95), stats.arrivalInterval.Percentile(99), stats.arrivalInterval.max
+    );
+    // Abort if string formatting failed or buffer overflowed
+    if (ret < 0 || ret >= length - offset) {
+      assert(false);
+      return;
+    }
+    offset += ret;
+  }
+
+  // Print the audio levels, where dialogue shows up in the center
+  AUDIO_LEVELS levels;
+  if (GetAudioLevels(&levels)) {
+    ret = snprintf(
+      &output[offset], length - offset,
+      "Audio level center/sides/peak: %.0f/%.0f/%.0f dB\n",
+      levels.center, levels.sides, levels.peak
+    );
+    // Abort if string formatting failed or buffer overflowed
+    if (ret < 0 || ret >= length - offset) {
+      assert(false);
+      return;
+    }
+    offset += ret;
   }
 }
 
@@ -944,9 +1005,36 @@ void MoonlightInstance::TogglePerformanceStats() {
 
   // Notify the JS code that performance stats overlay is enabled or disabled
   if (m_PerformanceStatsEnabled) {
-    PostToJs(std::string("StatMsg: ") + s_StatString.data());
+    // The overlay is filled in by the decoder thread within a second
+    PostToJs(std::string("StatMsg: "));
   } else {
     PostToJs(std::string("NoStatMsg: "));
+  }
+}
+
+void MoonlightInstance::DeliverPerformanceStats() {
+  std::string stats;
+  {
+    std::lock_guard<std::mutex> lock(s_StatMutex);
+    stats.swap(s_PendingStatString);
+    s_StatDeliveryPending = false;
+  }
+
+  // The overlay may have been disabled in the meantime, and the message would enable it again
+  if (g_Instance->m_PerformanceStatsEnabled) {
+    // The TV accepts frames faster than it decodes them, so a backlog inside of it doesn't show up
+    // in any of the timings above. Its playback position does tell how far it got.
+    double position = EM_ASM_DOUBLE({
+      const video = document.getElementById('wasm_module');
+      return video ? video.currentTime : 0;
+    });
+    double accepted = s_AcceptedPts;
+    if (position > 0.0 && accepted > position) {
+      char line[64];
+      snprintf(line, sizeof(line), "Waiting inside the TV: %.0f ms\n", (accepted - position) * 1000.0);
+      stats += line;
+    }
+    PostToJs(std::string("StatMsg: ") + stats);
   }
 }
 

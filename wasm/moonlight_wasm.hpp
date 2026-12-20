@@ -13,6 +13,7 @@
 #include <Limelight.h>
 #include <opus_multistream.h>
 
+#include "frame_pacer.hpp"
 #include "lib.hpp"
 
 #include "samsung/wasm/elementary_media_stream_source.h"
@@ -76,7 +77,21 @@ typedef struct _VIDEO_STATS {
   double renderedFps;                        // high-res
   double videoMegabitsPerSec;                // current video bitrate in Mbps, not including FEC overhead
   uint64_t measurementStartUs;               // microseconds
+  LatencyHistogram submitDelay;              // from the complete arrival of a frame until the TV accepted it
+  LatencyHistogram arrivalInterval;          // between the complete arrivals of two consecutive frames
 } VIDEO_STATS, *PVIDEO_STATS;
+
+// Levels of the decoded audio during the last second in dBFS. These are the only values kept of
+// the audio. They tell whether the sound that is common to both sides, which is where dialogue
+// is mixed, reaches the TV at all.
+typedef struct _AUDIO_LEVELS {
+  float center;
+  float sides;
+  float peak;
+} AUDIO_LEVELS;
+
+// Returns false if no audio was measured yet
+bool GetAudioLevels(AUDIO_LEVELS* levels);
 
 enum class LoadResult {
   Success, CertErr, PrivateKeyErr
@@ -171,6 +186,7 @@ class MoonlightInstance {
   static void AddVideoStats(VIDEO_STATS& src, VIDEO_STATS& dst);
   static void FormatVideoStats(VIDEO_STATS& stats, char* output, int length);
   void TogglePerformanceStats();
+  static void DeliverPerformanceStats();
 
   static int AudDecInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, void* context, int arFlags);
   static void AudDecCleanup(void);

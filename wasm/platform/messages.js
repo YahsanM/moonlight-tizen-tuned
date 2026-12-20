@@ -271,8 +271,14 @@ var sendMessage = function(method, params) {
 }
 
 var handlePromiseMessage = function(callbackId, type, msg) {
-  callbacks[callbackId][type](msg);
+  const callback = callbacks[callbackId];
   delete callbacks[callbackId];
+  // See handleMessage for why errors must not leave this function
+  try {
+    callback[type](msg);
+  } catch (error) {
+    console.error('%c[messages.js, handlePromiseMessage]', 'color: red;', 'Error: Failed to handle the result of a request!', error);
+  }
 }
 
 /**
@@ -282,6 +288,17 @@ var handlePromiseMessage = function(callbackId, type, msg) {
  * @return {void}
  */
 function handleMessage(msg) {
+  // The Wasm threads call this function through the queue that also carries their network calls.
+  // An error leaving it would stop that queue, and every later connection would time out until
+  // the application is restarted.
+  try {
+    processMessage(msg);
+  } catch (error) {
+    console.error('%c[messages.js, handleMessage]', 'color: red;', 'Error: Failed to handle the message: ' + msg, error);
+  }
+}
+
+function processMessage(msg) {
   console.log('%c[messages.js, handleMessage]', 'color: green;', 'Message data: ', msg);
   // If it's a recognized event, notify the appropriate function
   if (msg.indexOf('streamTerminated: ') === 0) {
